@@ -1,3 +1,4 @@
+import gc
 import os
 from typing import Any, Callable
 from dotenv import load_dotenv
@@ -8,6 +9,8 @@ from google.genai.errors import APIError
 from drive_tools import leer_apunte, listar_apuntes
 
 MODEL_ID = "gemini-3.5-flash-lite"
+MAX_HISTORY_ITEMS = 12
+MAX_TOOL_ITERATIONS = 4
 
 SYSTEM_INSTRUCTION = """Eres Nebo Agent, un asistente de estudio experto que responde preguntas basándose únicamente en los apuntes almacenados en la carpeta de Google Drive del usuario.
 
@@ -23,8 +26,8 @@ TOOL_MAP = {
     "leer_apunte": leer_apunte,
 }
 
-
 _client: genai.Client | None = None
+_config: types.GenerateContentConfig | None = None
 
 
 def _get_client() -> genai.Client:
@@ -40,12 +43,15 @@ def _get_client() -> genai.Client:
 
 
 def _get_config() -> types.GenerateContentConfig:
-    """Retorna la configuración estándar del agente con herramientas y system_instruction."""
-    return types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
-        tools=[listar_apuntes, leer_apunte],
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-    )
+    """Retorna y cachea la configuración estándar del agente con herramientas."""
+    global _config
+    if _config is None:
+        _config = types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTION,
+            tools=[listar_apuntes, leer_apunte],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        )
+    return _config
 
 
 def crear_chat(historial: list[dict[str, str]] | None = None):
@@ -53,10 +59,10 @@ def crear_chat(historial: list[dict[str, str]] | None = None):
     client = _get_client()
     contents_history = []
     if historial:
-        for item in historial:
+        for item in historial[-MAX_HISTORY_ITEMS:]:
             role = item.get("role", "user")
             text = item.get("text", "")
-            if text:
+            if text and role in ("user", "model"):
                 contents_history.append(
                     types.Content(
                         role=role,
@@ -76,39 +82,32 @@ def preguntar_agente(
     chat: Any = None,
     on_step: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Ejecuta el ciclo Reason -> Act -> Observe para responder una pregunta.
-
-    Args:
-        pregunta: Pregunta o instrucción del usuario.
-        historial: Lista opcional de mensajes previos `[{"role": "user"|"model", "text": "..."}]`.
-        chat: Sesión de chat existente (opcional, útil para mantener estado en CLI).
-        on_step: Callback opcional para reportar trazas en tiempo real.
-
-    Returns:
-        dict: Diccionario con `respuesta`, `fuentes` y `pasos`.
-    """
+    """Ejecuta el ciclo Reason -> Act -> Observe para responder una pregunta."""
     if not pregunta or not pregunta.strip():
         raise ValueError("La pregunta no puede estar vacía.")
 
     active_chat = chat if chat is not None else crear_chat(historial=historial)
     pasos: list[dict[str, Any]] = []
     fuentes: list[str] = []
+    iterations = 0
 
     try:
         response = active_chat.send_message(pregunta.strip())
 
-        while response.function_calls:
+        while response.function_calls and iterations < MAX_TOOL_ITERATIONS:
+            iterations += 1
             function_responses = []
             for call in response.function_calls:
                 name = call.name
                 args = dict(call.args) if call.args else {}
 
-                paso_act = {
-                    "tipo": "Reason -> Act",
-                    "herramienta": name,
-                    "argumentos": args,
-                }
-                pasos.append(paso_act)
+                pasos.append(
+                    {
+                        "tipo": "Reason -> Act",
+                        "herramienta": name,
+                        "argumentos": args,
+                    }
+                )
                 if on_step:
                     on_step(f"[Reason -> Act] Llamando a `{name}` con argumentos: {args}")
 
@@ -124,12 +123,13 @@ def preguntar_agente(
                         fuentes.append(doc_name)
 
                 estado = "error" if isinstance(result, dict) and "error" in result else "ok"
-                paso_obs = {
-                    "tipo": "Observe",
-                    "herramienta": name,
-                    "estado": estado,
-                }
-                pasos.append(paso_obs)
+                pasos.append(
+                    {
+                        "tipo": "Observe",
+                        "herramienta": name,
+                        "estado": estado,
+                    }
+                )
                 if on_step:
                     on_step(f"[Observe] Datos recibidos de `{name}` (estado: {estado}).")
 
@@ -141,6 +141,7 @@ def preguntar_agente(
                 )
 
             response = active_chat.send_message(function_responses)
+            del function_responses
 
         return {
             "respuesta": response.text or "",
@@ -150,3 +151,5 @@ def preguntar_agente(
 
     except APIError as e:
         raise RuntimeError(f"Error de la API de Gemini: {e}") from e
+    finally:
+        gc.collect()

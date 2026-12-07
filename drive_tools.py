@@ -1,3 +1,4 @@
+import gc
 import io
 import json
 import os
@@ -11,11 +12,17 @@ from pypdf import PdfReader
 load_dotenv()
 
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
-MAX_CONTENT_CHARS = 50_000
+MAX_CONTENT_CHARS = 15_000
+
+_drive_service = None
 
 
 def _get_drive_service():
-    """Crea y retorna un cliente autenticado de Google Drive API v3."""
+    """Crea, cachea y retorna un cliente autenticado de Google Drive API v3."""
+    global _drive_service
+    if _drive_service is not None:
+        return _drive_service
+
     service_account_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
     if service_account_json:
         info = json.loads(service_account_json)
@@ -31,7 +38,9 @@ def _get_drive_service():
         creds = service_account.Credentials.from_service_account_file(
             creds_path, scopes=SCOPES
         )
-    return build("drive", "v3", credentials=creds)
+
+    _drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
+    return _drive_service
 
 
 def _download_media(request) -> io.BytesIO:
@@ -50,10 +59,6 @@ def listar_apuntes() -> dict:
 
     Úsala primero cuando necesites saber qué archivos o temas existen en los apuntes
     del usuario, o para obtener el `file_id` de un documento específico antes de leerlo.
-
-    Returns:
-        dict: Diccionario con la lista de archivos (`id`, `name`, `mimeType`) y el total,
-              o un mensaje de error si falla la conexión.
     """
     folder_id = os.getenv("DRIVE_FOLDER_ID")
     if not folder_id:
@@ -85,19 +90,53 @@ def listar_apuntes() -> dict:
         return {"error": f"Error inesperado al listar apuntes: {e}"}
 
 
+def _extraer_texto_pdf_acotado(buffer: io.BytesIO) -> tuple[str, int, bool]:
+    """Extrae texto página a página deteniéndose al alcanzar MAX_CONTENT_CHARS."""
+    reader = PdfReader(buffer)
+    total_pages = len(reader.pages)
+    fragmentos: list[str] = []
+    acumulado = 0
+    truncado = False
+
+    try:
+        for idx in range(total_pages):
+            page_text = (reader.pages[idx].extract_text() or "").strip()
+            if not page_text:
+                continue
+
+            bloque = f"--- Página {idx + 1} ---\n{page_text}"
+            separador = "\n\n" if fragmentos else ""
+            restante = MAX_CONTENT_CHARS - acumulado
+
+            if restante <= 0:
+                truncado = True
+                break
+
+            if len(separador) + len(bloque) > restante:
+                parte_util = bloque[: max(0, restante - len(separador))]
+                if parte_util:
+                    fragmentos.append(f"{separador}{parte_util}")
+                    acumulado += len(separador) + len(parte_util)
+                truncado = True
+                break
+
+            fragmentos.append(f"{separador}{bloque}")
+            acumulado += len(separador) + len(bloque)
+    finally:
+        del reader
+
+    texto = "".join(fragmentos).strip()
+    del fragmentos
+    return texto, total_pages, truncado
+
+
 def leer_apunte(file_id: str) -> dict:
     """Descarga y extrae el contenido de texto de un apunte específico de Google Drive.
 
     Úsala después de `listar_apuntes()` cuando necesites leer el contenido de un archivo
     (PDF, texto plano, Markdown o Google Doc) usando su `file_id`.
-
-    Args:
-        file_id: El identificador único del archivo en Google Drive.
-
-    Returns:
-        dict: Diccionario con `file_id`, `name`, `paginas_o_longitud` y `contenido`,
-              o un mensaje de error si el archivo no existe o no tiene texto extraíble.
     """
+    buffer: io.BytesIO | None = None
     try:
         service = _get_drive_service()
         meta = (
@@ -113,19 +152,21 @@ def leer_apunte(file_id: str) -> dict:
                 fileId=file_id, mimeType="text/plain"
             )
             buffer = _download_media(request)
-            texto = buffer.read().decode("utf-8", errors="replace").strip()
-            paginas_o_longitud = f"{len(texto)} caracteres (Google Doc)"
+            raw_text = buffer.read().decode("utf-8", errors="replace").strip()
+            truncado = len(raw_text) > MAX_CONTENT_CHARS
+            texto = raw_text[:MAX_CONTENT_CHARS]
+            paginas_o_longitud = f"{len(raw_text)} caracteres (Google Doc)"
+            del raw_text
+            if truncado:
+                texto += (
+                    f"\n\n[AVISO: Contenido truncado a {MAX_CONTENT_CHARS} caracteres "
+                    "para optimizar memoria y contexto.]"
+                )
         elif mime_type == "application/pdf":
             request = service.files().get_media(fileId=file_id)
             buffer = _download_media(request)
-            reader = PdfReader(buffer)
-            paginas = []
-            for idx, page in enumerate(reader.pages, start=1):
-                page_text = (page.extract_text() or "").strip()
-                if page_text:
-                    paginas.append(f"--- Página {idx} ---\n{page_text}")
-            texto = "\n\n".join(paginas).strip()
-            paginas_o_longitud = f"{len(reader.pages)} páginas"
+            texto, total_pages, truncado = _extraer_texto_pdf_acotado(buffer)
+            paginas_o_longitud = f"{total_pages} páginas"
             if not texto:
                 return {
                     "file_id": file_id,
@@ -136,23 +177,30 @@ def leer_apunte(file_id: str) -> dict:
                         "documento escaneado o basado en imágenes)."
                     ),
                 }
+            if truncado:
+                texto += (
+                    f"\n\n[AVISO: Contenido truncado a {MAX_CONTENT_CHARS} caracteres "
+                    "para optimizar memoria y contexto.]"
+                )
         elif mime_type in ("text/plain", "text/markdown"):
             request = service.files().get_media(fileId=file_id)
             buffer = _download_media(request)
-            texto = buffer.read().decode("utf-8", errors="replace").strip()
-            paginas_o_longitud = f"{len(texto)} caracteres"
+            raw_text = buffer.read().decode("utf-8", errors="replace").strip()
+            truncado = len(raw_text) > MAX_CONTENT_CHARS
+            texto = raw_text[:MAX_CONTENT_CHARS]
+            paginas_o_longitud = f"{len(raw_text)} caracteres"
+            del raw_text
+            if truncado:
+                texto += (
+                    f"\n\n[AVISO: Contenido truncado a {MAX_CONTENT_CHARS} caracteres "
+                    "para optimizar memoria y contexto.]"
+                )
         else:
             return {
                 "file_id": file_id,
                 "name": name,
                 "error": f"Tipo de archivo no soportado para lectura de texto: {mime_type}",
             }
-
-        if len(texto) > MAX_CONTENT_CHARS:
-            texto = (
-                texto[:MAX_CONTENT_CHARS]
-                + f"\n\n[AVISO: Contenido truncado a {MAX_CONTENT_CHARS} caracteres para no saturar el contexto.]"
-            )
 
         return {
             "file_id": file_id,
@@ -165,3 +213,8 @@ def leer_apunte(file_id: str) -> dict:
         return {"file_id": file_id, "error": f"Error HTTP al descargar el archivo: {e}"}
     except Exception as e:
         return {"file_id": file_id, "error": f"Error inesperado al leer el apunte: {e}"}
+    finally:
+        if buffer is not None:
+            buffer.close()
+            del buffer
+        gc.collect()
