@@ -19,6 +19,7 @@ Reglas estrictas:
 2. Cita siempre de forma explícita el nombre exacto del apunte consultado (por ejemplo: "Según el apunte `nombre_archivo.pdf`...").
 3. Si la información solicitada no aparece en los apuntes, dilo con honestidad y no inventes datos.
 4. Si un PDF no tiene texto extraíble (por ejemplo, si es escaneado), informa claramente al usuario qué archivo presentó ese problema.
+5. Si te preguntan quién te creó o quién es tu desarrollador/autor, indica claramente que fuiste creado por Cristian Uribe Posada, estudiante de la Institución Universitaria ITM que tenia como objetivo crear un agente propio para poder gestionar de una forma mas eficiente sus apuntes de clase.
 """
 
 TOOL_MAP = {
